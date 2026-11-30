@@ -1,0 +1,336 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+//  Global CTA Trend Model — replica of Carson's chart            v2 (2026-11-29)
+//  Source chart: Ryan Detrick (Carson Investment Research), X, Nov 26 2026,
+//  "Carson Proprietary Global CTA Trend Model Is Extreme Short vs. the Past 3 Years"
+//
+//  WHAT CARSON'S CHART SHOWS (checked by digitising the chart image, see bottom)
+//    • Estimated CTA exposure, -100%…+100%: cap-weighted average of price-based
+//      trend signals on S&P 500, S&P 400, Nasdaq-100, Russell 2000, Developed
+//      Intl and EM. Price panel is ACWI.
+//    • Extreme-short zone = bottom 10% of daily readings since 2023 (≤ -4%).
+//      The digitised series agrees: 9.9% of days are ≤ -4% (10th pct -3.6%),
+//      and the 4th percentile is -12.7% — the chart is internally consistent.
+//    • A vertical line marks the day the model ENTERS the zone — but not every
+//      entry. Three clear re-entries got no line (five counting borderline
+//      touches in Oct 2023 and Apr 2025): each came 10–21 days after the prior
+//      entry, after exposure had only recovered to ≤ +6%. Every marked entry
+//      came ≥ 42 days after the prior one, after a recovery to ≥ +21%.
+//      So there is a re-arm rule; v1 of this script did not have one that fits.
+//    • The shading is the zone BELOW the threshold, not everything below 0.
+//
+//  WHAT THIS SCRIPT DOES (Carson's formula is not public — this is a proxy)
+//    1. Per market: four horizons, each = horizon return ÷ (daily vol × √horizon),
+//       saturated to [-1,+1]; market signal = average of the four.
+//    2. Exposure = weighted average of the six market signals × 100.
+//    3. Threshold = 10th percentile of this model's OWN readings since the start
+//       date. (Carson's -4% is on Carson's scale; it does not transfer.)
+//    4. Dot = fresh entry into the zone, only when armed. Re-arms once exposure
+//       recovers "Re-arm margin" points above the threshold, with a minimum gap.
+//    5. Default "Full sample" mode recomputes the threshold over the whole
+//       sample and redraws all dots on the last bar — that is Carson's
+//       (hindsight) method. Alerts use the expanding threshold, which on the
+//       current bar is the same number, so the live signal matches.
+//
+//  LOAD ON:  AMEX:ACWI, daily.
+// ─────────────────────────────────────────────────────────────────────────────
+indicator("Global CTA Trend Model (Carson replica) v2", shorttitle = "Global CTA trend",
+     overlay = false, precision = 1, max_bars_back = 5000,
+     max_labels_count = 500, max_lines_count = 500, max_boxes_count = 5)
+
+// ───────────────────────────── Inputs ─────────────────────────────
+gB = "Markets — weight = share of total, %"
+sym1 = input.symbol("SP:SPX",     "S&P 500",        inline = "1", group = gB)
+w1   = input.float(44.0, "w", minval = 0, step = 1,   inline = "1", group = gB)
+sym2 = input.symbol("SP:MID",     "S&P 400",        inline = "2", group = gB)
+w2   = input.float(2.5,  "w", minval = 0, step = 0.5, inline = "2", group = gB)
+sym3 = input.symbol("NASDAQ:NDX", "Nasdaq-100",     inline = "3", group = gB)
+w3   = input.float(25.0, "w", minval = 0, step = 1,   inline = "3", group = gB)
+sym4 = input.symbol("TVC:RUT",    "Russell 2000",   inline = "4", group = gB)
+w4   = input.float(2.5,  "w", minval = 0, step = 0.5, inline = "4", group = gB)
+sym5 = input.symbol("AMEX:EFA",   "Developed Intl", inline = "5", group = gB)
+w5   = input.float(19.0, "w", minval = 0, step = 1,   inline = "5", group = gB)
+sym6 = input.symbol("AMEX:EEM",   "Emerging Mkts",  inline = "6", group = gB)
+w6   = input.float(7.0,  "w", minval = 0, step = 1,   inline = "6", group = gB)
+
+gS = "Trend signals (trading days)"
+lb1 = input.int(20,  "Horizon 1", minval = 2, inline = "h", group = gS)
+lb2 = input.int(60,  "2",         minval = 2, inline = "h", group = gS)
+lb3 = input.int(120, "3",         minval = 2, inline = "h", group = gS)
+lb4 = input.int(250, "4",         minval = 2, inline = "h", group = gS)
+volLen = input.int(60, "Vol lookback", minval = 5, group = gS)
+sat    = input.float(3.0, "Saturation (vol units)", minval = 0.25, step = 0.25, group = gS,
+     tooltip = "A horizon return of ±sat vol-units counts as fully long/short. 3.0 fit Carson's digitised line best (r≈0.89 on an ACWI-only test); 1.5 was the v1 default.")
+
+gZ = "Extreme-short zone"
+MODE_FULL = "Full sample (as Carson, hindsight)"
+MODE_EXP  = "Expanding (no hindsight)"
+MODE_FIX  = "Fixed level"
+startT   = input.time(timestamp(2023, 1, 1, 0, 0), "Sample start", group = gZ)
+thrMode  = input.string(MODE_FULL, "Threshold", options = [MODE_FULL, MODE_EXP, MODE_FIX], group = gZ)
+thrPct   = input.float(10.0, "Percentile", minval = 1, maxval = 50, group = gZ)
+thrFixed = input.float(-4.0, "Fixed level (%) — only for 'Fixed level'", step = 0.5, group = gZ,
+     tooltip = "Carson's -4% is on Carson's scale. Use only after you have matched this model's scale to theirs.")
+rearmRel = input.float(15.0, "Re-arm margin (points above threshold)", minval = 0, step = 1, group = gZ,
+     tooltip = "Carson's chart: unmarked re-entries followed recoveries of ≤ +6%; marked ones followed ≥ +21%. 15 sits between.")
+minGap   = input.int(20, "Min bars between dots", minval = 1, group = gZ,
+     tooltip = "Carson's chart: unmarked re-entries came 10-21 calendar days after the prior entry; marked ones ≥ 42 days.")
+
+gD = "Display"
+showVlines  = input.bool(true, "Vertical lines at dots", group = gD)
+showTroughs = input.bool(true, "Label episode lows deeper than", inline = "t", group = gD)
+troughMin   = input.float(-25.0, "", inline = "t", group = gD)
+showTbl     = input.bool(true, "Readout table", group = gD)
+lineCol  = input.color(#e03131, "Exposure line", group = gD)
+zoneCol  = input.color(color.new(#f4b6b6, 55), "Zone shade", group = gD)
+vCol     = input.color(color.new(#a86b6b, 60), "Vertical lines", group = gD)
+
+// ───────────────────────────── Model ─────────────────────────────
+f_sig(int L, float dv) =>
+    float r = bar_index >= L and close[L] > 0 ? close / close[L] - 1.0 : na
+    float z = na(r) or na(dv) or dv == 0 ? na : r / (dv * math.sqrt(L))
+    na(z) ? na : math.max(-sat, math.min(sat, z)) / sat
+
+// Evaluated inside request.security → `close` is that market's daily close.
+f_trend() =>
+    float lr = close[1] > 0 ? math.log(close / close[1]) : na
+    float dv = ta.stdev(lr, volLen)
+    s1 = f_sig(lb1, dv)
+    s2 = f_sig(lb2, dv)
+    s3 = f_sig(lb3, dv)
+    s4 = f_sig(lb4, dv)
+    n  = (na(s1) ? 0 : 1) + (na(s2) ? 0 : 1) + (na(s3) ? 0 : 1) + (na(s4) ? 0 : 1)
+    n > 0 ? (nz(s1) + nz(s2) + nz(s3) + nz(s4)) / n : na
+
+m1 = request.security(sym1, "D", f_trend(), lookahead = barmerge.lookahead_off)
+m2 = request.security(sym2, "D", f_trend(), lookahead = barmerge.lookahead_off)
+m3 = request.security(sym3, "D", f_trend(), lookahead = barmerge.lookahead_off)
+m4 = request.security(sym4, "D", f_trend(), lookahead = barmerge.lookahead_off)
+m5 = request.security(sym5, "D", f_trend(), lookahead = barmerge.lookahead_off)
+m6 = request.security(sym6, "D", f_trend(), lookahead = barmerge.lookahead_off)
+
+wSum = (na(m1) ? 0.0 : w1) + (na(m2) ? 0.0 : w2) + (na(m3) ? 0.0 : w3) +
+       (na(m4) ? 0.0 : w4) + (na(m5) ? 0.0 : w5) + (na(m6) ? 0.0 : w6)
+expo = wSum > 0 ? 100.0 * (nz(m1) * w1 + nz(m2) * w2 + nz(m3) * w3 +
+                           nz(m4) * w4 + nz(m5) * w5 + nz(m6) * w6) / wSum : na
+
+// ───────────────────────────── History ─────────────────────────────
+var aE   = array.new<float>()   // exposure
+var aThr = array.new<float>()   // expanding threshold as of that bar
+var aT   = array.new<int>()     // bar time
+var aC   = array.new<float>()   // chart close (ACWI)
+
+inWin = time >= startT and not na(expo)
+if inWin
+    aE.push(expo)
+
+float thrExp = inWin and aE.size() >= 20 ? aE.percentile_nearest_rank(thrPct) : na
+if inWin
+    aThr.push(thrExp)
+    aT.push(time)
+    aC.push(close)
+
+// ───────────────────────────── Live signal (for alerts) ─────────────────────────────
+// On the current bar the expanding threshold equals the full-sample one, so this
+// is what Carson's method would print today.
+float thrLive = thrMode == MODE_FIX ? thrFixed : thrExp
+bool  inZoneL = inWin and not na(thrLive) and expo <= thrLive
+var bool armedL = true
+var int  lastL  = na
+bool dotL = inZoneL and not inZoneL[1] and armedL and (na(lastL) or bar_index - lastL >= minGap)
+if dotL
+    armedL := false
+    lastL  := bar_index
+else if not armedL and not na(thrLive) and expo > thrLive + rearmRel
+    armedL := true
+
+// ───────────────────────────── Plots ─────────────────────────────
+pE = plot(expo, "Estimated CTA exposure (%)", color = lineCol, linewidth = 2)
+hline(0,   "Zero",  color = color.new(color.black, 10), linestyle = hline.style_solid)
+hline(50,  "+50%",  color = color.new(color.gray, 85), linestyle = hline.style_dotted)
+hline(100, "+100%", color = color.new(color.gray, 85), linestyle = hline.style_dotted)
+
+// per-bar threshold + shading (Expanding / Fixed modes); Full mode draws these on the last bar
+pThr   = plot(thrMode == MODE_FULL ? na : thrLive, "Threshold (per bar)", color = color.new(#e03131, 30), style = plot.style_linebr)
+pFloor = plot(thrMode == MODE_FULL ? na : -75, "Zone floor", color = color.new(color.white, 100), display = display.none)
+fill(pThr, pFloor, color = zoneCol, title = "Zone shade")
+
+plot(barstate.islast ? expo : na, "Latest", color = color.black, style = plot.style_circles, linewidth = 9)
+plot(barstate.islast ? close : na, "Latest on price", color = color.black, style = plot.style_circles, linewidth = 6, force_overlay = true)
+
+plot(100 * m1, "S&P 500 signal",      color = color.new(color.blue,   40), display = display.none)
+plot(100 * m2, "S&P 400 signal",      color = color.new(color.teal,   40), display = display.none)
+plot(100 * m3, "Nasdaq-100 signal",   color = color.new(color.purple, 40), display = display.none)
+plot(100 * m4, "Russell 2000 signal", color = color.new(color.orange, 40), display = display.none)
+plot(100 * m5, "Dev Intl signal",     color = color.new(color.green,  40), display = display.none)
+plot(100 * m6, "EM signal",           color = color.new(color.maroon, 40), display = display.none)
+
+// ───────────────────────────── Dots, lines, troughs (redrawn on last bar) ─────────────────────────────
+var drawnL = array.new<label>()
+var drawnN = array.new<line>()
+var drawnB = array.new<box>()
+var int   nDots     = 0
+var int   lastDotT  = na
+var float thrShown  = na
+
+f_ord(int n) =>
+    m100 = n % 100
+    m10  = n % 10
+    suf  = m100 >= 11 and m100 <= 13 ? "th" : m10 == 1 ? "st" : m10 == 2 ? "nd" : m10 == 3 ? "rd" : "th"
+    str.tostring(n) + suf
+
+if barstate.islast and aE.size() > 0
+    for l in drawnL
+        label.delete(l)
+    for ln in drawnN
+        line.delete(ln)
+    for bx in drawnB
+        box.delete(bx)
+    drawnL.clear()
+    drawnN.clear()
+    drawnB.clear()
+
+    int   n       = aE.size()
+    float thrFull = aE.percentile_nearest_rank(thrPct)
+    thrShown := thrMode == MODE_FULL ? thrFull : thrLive
+
+    if thrMode == MODE_FULL
+        drawnB.push(box.new(aT.get(0), thrFull, time, -75, xloc = xloc.bar_time,
+             bgcolor = zoneCol, border_color = color.new(color.white, 100)))
+        drawnN.push(line.new(aT.get(0), thrFull, time, thrFull, xloc = xloc.bar_time,
+             color = color.new(#e03131, 20), style = line.style_dashed, width = 1))
+
+    bool  armed  = true
+    int   lastI  = -1000000
+    bool  prevIn = false
+    float epMin  = na
+    int   epI    = na
+    int   cnt    = 0
+    int   lastT  = na
+    for i = 0 to n - 1
+        float e  = aE.get(i)
+        float th = thrMode == MODE_FULL ? thrFull : thrMode == MODE_FIX ? thrFixed : aThr.get(i)
+        bool  inZ = not na(th) and e <= th
+        if inZ and not prevIn and armed and i - lastI >= minGap
+            int t = aT.get(i)
+            drawnL.push(label.new(t, e, "", xloc = xloc.bar_time, style = label.style_circle,
+                 color = #e03131, size = size.tiny))
+            drawnL.push(label.new(t, aC.get(i), "", xloc = xloc.bar_time, style = label.style_circle,
+                 color = color.black, size = size.tiny, force_overlay = true))
+            if showVlines
+                drawnN.push(line.new(t, e, t, e + 1, xloc = xloc.bar_time, extend = extend.both, color = vCol))
+                drawnN.push(line.new(t, aC.get(i), t, aC.get(i) * 1.01, xloc = xloc.bar_time,
+                     extend = extend.both, color = vCol, force_overlay = true))
+            armed := false
+            lastI := i
+            cnt   += 1
+            lastT := t
+            epMin := e
+            epI   := i
+        else if not armed
+            if e < epMin
+                epMin := e
+                epI   := i
+            if not na(th) and e > th + rearmRel
+                if showTroughs and epMin <= troughMin
+                    drawnL.push(label.new(aT.get(epI), epMin,
+                         str.format_time(aT.get(epI), "M/d/yyyy") + ": " + str.tostring(epMin, "#") + "%",
+                         xloc = xloc.bar_time, style = label.style_label_up,
+                         color = color.new(color.white, 100), textcolor = #c92a2a, size = size.small))
+                armed := true
+                epMin := na
+        prevIn := inZ
+    nDots    := cnt
+    lastDotT := lastT
+
+// ───────────────────────────── Readout ─────────────────────────────
+var table tb = table.new(position.top_right, 2, 13, bgcolor = color.new(color.white, 10),
+     border_color = color.new(color.gray, 70), border_width = 1)
+
+f_row(int r, string k, string v, color c) =>
+    table.cell(tb, 0, r, k, text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, r, v, text_color = c, text_size = size.small, text_halign = text.align_right)
+
+f_pct(float x) => na(x) ? "—" : (x >= 0 ? "+" : "") + str.tostring(x, "#.0") + "%"
+
+if showTbl and barstate.islast and aE.size() > 0
+    int below = 0
+    int n = aE.size()
+    for i = 0 to n - 1
+        if aE.get(i) <= expo
+            below += 1
+    int pr = int(math.round(100.0 * below / n))
+    bool inZ = not na(thrShown) and expo <= thrShown
+
+    f_row(0,  "Exposure", f_pct(expo), expo >= 0 ? color.black : color.red)
+    f_row(1,  "Percentile since " + str.format_time(startT, "yyyy"), f_ord(pr), color.black)
+    f_row(2,  "Threshold (" + str.tostring(thrPct, "#") + "th pct)", f_pct(thrShown), color.red)
+    f_row(3,  "Status", inZ ? "EXTREME SHORT" : expo < 0 ? "net short" : "net long", inZ ? color.red : color.black)
+    f_row(4,  "Dots since start", str.tostring(nDots), color.black)
+    f_row(5,  "Last dot", na(lastDotT) ? "—" : str.format_time(lastDotT, "yyyy-MM-dd"), color.black)
+    f_row(6,  "Re-armed (live)", armedL ? "yes" : "no — needs > " + f_pct(thrLive + rearmRel), color.black)
+    f_row(7,  "S&P 500",        f_pct(100 * m1), m1 >= 0 ? color.black : color.red)
+    f_row(8,  "S&P 400",        f_pct(100 * m2), m2 >= 0 ? color.black : color.red)
+    f_row(9,  "Nasdaq-100",     f_pct(100 * m3), m3 >= 0 ? color.black : color.red)
+    f_row(10, "Russell 2000",   f_pct(100 * m4), m4 >= 0 ? color.black : color.red)
+    f_row(11, "Developed Intl", f_pct(100 * m5), m5 >= 0 ? color.black : color.red)
+    f_row(12, "Emerging Mkts",  f_pct(100 * m6), m6 >= 0 ? color.black : color.red)
+
+// ───────────────────────────── Alerts ─────────────────────────────
+alertcondition(dotL, "Extreme-short dot", "Global CTA trend replica: new extreme-short dot")
+alertcondition(ta.crossover(expo, 0), "Flip net long", "Global CTA trend replica crossed back above 0%")
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  CARSON'S DOTS — measured from the chart image's pixels, not eyeballed.
+//  Axis fit from the nine "Jan/Jul" tick labels: residuals < 0.4 px
+//  (1 px ≈ 0.7 calendar day). Dates are ±1 trading day. The 11/25/2026
+//  labelled point measures as 11/24–11/26, which confirms the calibration.
+//
+//    #   date (±1 td)      exposure on that day   ACWI line that day
+//    1   2023-01-03        -10%                   ~82.5  window start (already short)
+//    2   2023-02-22/23     -8%                    ~86
+//    3   2023-05-02/03     -7%                    ~87
+//    4   2023-08-16/17     -16%                   ~92
+//    5   2023-09-26/27     -5%                    ~89.5
+//    6   2024-08-05        -13%                   ~107
+//    7   2025-01-10        -13%                   ~116.5
+//    8   2025-03-10/11     -13%                   ~116.5
+//    9   2026-03-13        -7%                    ~141.5
+//    10  2026-11-03/04     -6%                    ~158.5
+//    —   2026-11-25        -13% (latest; no line). The line dipped to about
+//                          -23% to -25% on Nov 19-20 before that reading.
+//  Carson's black price dots are drawn ~3 points (≈15 px) BELOW the ACWI line
+//  every time — a drawing offset — so read price off the line, not the dots.
+//
+//  Unmarked zone re-entries (no line):  2025-03-31, 2026-03-23, 2026-11-16,
+//  plus borderline 2023-10-12 and 2025-04-15 (exposure only got back to about
+//  -1% to -4%, within digitising error). The replica should NOT dot these.
+//  Episode lows: 10/27/2023 -45% (labelled), 4/8/2025 ~-24%, 3/30/2026 -29%
+//  (labelled), 11/20/2026 ~-25% so far.
+//
+//  WHAT WAS TESTED, AND WHAT WAS NOT
+//    Tested: a one-market version (momentum on the digitised ACWI line, 20/60/
+//    120-day horizons, since 250-day needs pre-2023 data the chart lacks) vs
+//    Carson's digitised exposure: correlation 0.87-0.89, best at saturation
+//    3.0; it hit 4 of 7 testable dots within a week (missed Aug 2023; Jan 2025
+//    and Mar 2026 fired ~1-2 weeks off). Carson's line ≈ 0.66 × model + 12, so
+//    Carson's model is less extreme and sits higher — consistent with a slow
+//    long-horizon leg that stays long in a bull market.
+//    NOT tested: this six-market script on real index data (no market-data
+//    access from where it was written). Run it, then fit in this order:
+//      1. Dot dates vs the table above (including NO dots on the re-entries).
+//      2. Correlation of the line with Carson's shape: troughs Oct 27 2023,
+//         Apr 8 2025, Mar 30 2026; peaks ~+90% in Mar/May/Jul 2024.
+//      3. Only then scale: if you want Carson's absolute levels, fit
+//         a·expo + b against the table and switch to "Fixed level".
+//
+//  KNOWN LIMITS OF THE PROXY
+//    • Nasdaq-100 is almost entirely inside the S&P 500; cap-weighting both
+//      (as Carson describes) double-counts mega-cap tech. Kept to match Carson.
+//    • Weights are static shares; true cap weights drift over time.
+//    • EFA/EEM are ETFs: semi-annual ex-dividend drops show up as one-day
+//      price falls (~1-2%) in the short horizon. The US legs are price indices.
+//    • Full-sample mode uses hindsight exactly as Carson's chart does; earlier
+//      dots can move as new data changes the 10th percentile.
+//    • Verify SP:MID and TVC:RUT load on your plan; fallbacks AMEX:MDY, AMEX:IWM.
+// ─────────────────────────────────────────────────────────────────────────────

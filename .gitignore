@@ -1,0 +1,6 @@
+# Carson chart image and anything digitised from it stay out of this repo
+*.png
+*.jpg
+out/
+*.csv
+__pycache__/
