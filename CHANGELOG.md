@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-28: code and docs cleanup
+- Split the Python scripts into named functions and gave the indicator's variables clearer names. Calculations are unchanged.
+- **Match count corrected:** 8 of Carson's 10 dots match a model dot on real data, not 9. Jan 3 2023 is the first day of his chart and had been paired by hand.
+- The README now says that the TradingView script itself has not been checked on real index data, and lists how its settings differ from the Python version.
+
 ## v2.0 — 2026-11-29: audit and fixes
 
 I re-checked v1 from the chart's pixels instead of eyeballing it, then tested the dot rule against real data.
