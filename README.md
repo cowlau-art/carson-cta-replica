@@ -48,12 +48,23 @@ A Python version runs on real index data in my [breadth-thrust-dashboard](../../
 The rule above sits between the two groups. Two borderline touches with no dot (Oct 12 2023, Apr 15 2025) are left out: exposure had only recovered to about −1% to −4%, which is within digitising error.
 
 **4. The Python version on real index data, 2023–2026:**
-- 8 of Carson's 10 dots land within 10 calendar days of a model dot. May 3, 2023 is a miss. Jan 3, 2023 can't be tested this way: it is the first day of his chart, and `cta_rebuild.py` pairs it by hand.
+- 9 of Carson's 10 dots land within 10 calendar days of a model dot. May 3, 2023 is the miss. His Jan 3, 2023 dot, on the first day of his chart, is matched by a model dot on Jan 5.
 - No extra dots.
 - None of Carson's three undotted drops gets a dot.
 - As a code check, the rebuild script reproduces the pipeline's own stored exposure to within 0.05 points on average. This is not a comparison with Carson's line.
 
-**5. Single-market shape test** (`fit_trend_proxy.py`, momentum on the digitised ACWI line):
+**5. What the S&P 500 did a year after each dot**, from the Python version, 2000 to 2026 (price change over 252 sessions):
+
+| | Dots | Average | Share that rose |
+|---|---|---|---|
+| All dots | 76 | +8.2% | 74% |
+| S&P above its 200-day average at the dot | 44 | +10.7% | 81% |
+| S&P below it | 32 | +4.8% | 66% |
+| Every session since 2000, for comparison | | +7.9% | 76% |
+
+So a dot on its own says almost nothing about the next year. Dots too recent to have a full year behind them are counted but not averaged.
+
+**6. Single-market shape test** (`fit_trend_proxy.py`, momentum on the digitised ACWI line):
 - Best correlation with Carson's line is 0.89, at saturation 3.0.
 - Carson ≈ 0.66 × model + 12, so his line is less extreme and sits higher. That fits a slow long-horizon leg.
 - On its own it times only 4 of 7 testable dots within 5 days, so a single market isn't enough to time the signals.
